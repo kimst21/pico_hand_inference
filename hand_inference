@@ -1,0 +1,345 @@
+# ============================================================
+# hand_inference_annotated.py
+# Edge AI 4편 / PC 손 추적 프로그램 — "한 줄씩 해석본" (공부용)
+#
+# 한마디로: "카메라에서 손을 찾아 좌표를 계속 보내다가,
+#           손이 멈추면 그 손 모양을 96×96으로 잘라 추론용으로 보낸다"
+# ============================================================
+
+
+# ───────────────────────────────────────────────
+# [1] 라이브러리
+# ───────────────────────────────────────────────
+import socket        # ESP32-CAM에 UDP로 데이터 전송
+import time          # 시간 측정, 쿨다운
+import collections   # 최근 좌표를 모으는 큐(deque)
+import numpy as np   # 좌표 통계(표준편차) 계산
+import cv2           # 영상 읽기·그리기(OpenCV)
+import mediapipe as mp   # 손 검출 AI
+
+from segmenter import segment_hand_to_96x96   # 손 영역만 96×96으로 잘라주는 함수(별도 파일)
+
+
+# ───────────────────────────────────────────────
+# [2] 설정값
+# ───────────────────────────────────────────────
+ESP32_IP   = "192.168.219.130"                  # 데이터를 보낼 ESP32-CAM 주소
+ESP32_PORT = 4210
+URL        = "http://192.168.219.130:81/stream" # ESP32-CAM 영상 스트림 주소
+
+# --- 정지 감지 설정 ---
+WINDOW_SIZE = 90              # 최근 90프레임의 좌표를 봄
+STILLNESS_THRESHOLD = 10     # 좌표 흔들림이 이보다 작으면 "멈춤"으로 판단
+MIN_FRAMES_FOR_DETECT = 60   # 최소 60프레임은 모여야 판단 시작
+COOLDOWN_SEC = 18.0          # 한 번 추론 후 다음까지 쉬는 시간(음성 끝날 때까지)
+
+# --- 추론 이미지 규격 ---
+RAW_W = 96
+RAW_H = 96
+RAW_SIZE = RAW_W * RAW_H      # 9216 (보낼 데이터 크기)
+
+UDP_DATA_CHUNK = 512         # UDP는 한 번에 많이 못 보내므로 512바이트씩 쪼갬
+UDP_CHUNK_DELAY = 0.005      # 조각 사이 잠깐 쉼(받는 쪽이 놓치지 않게)
+
+# --- 디버그 저장 ---
+SAVE_DEBUG_IMAGE = True
+DEBUG_IMAGE_PATH = "debug_live.png"   # 보낸 이미지를 눈으로 확인용 저장
+DEBUG_RAW_PATH = "last_sent.raw"
+
+# --- 스트림 끊김 대응 ---
+MAX_READ_FAIL = 30           # 영상 읽기 30번 연속 실패하면 재연결
+RECONNECT_WAIT = 2.0         # 재연결 시도 간격
+
+
+# ───────────────────────────────────────────────
+# [3] UDP 소켓 + MediaPipe(손 검출) 준비
+# ───────────────────────────────────────────────
+sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)   # UDP 통로 만들기
+
+mp_hands = mp.solutions.hands
+mp_draw = mp.solutions.drawing_utils
+hands = mp_hands.Hands(
+    max_num_hands=1,            # 손 1개만 추적
+    model_complexity=0,        # 0=가장 가벼움(빠름)
+    min_detection_confidence=0.3,
+    min_tracking_confidence=0.3
+)
+
+
+# ───────────────────────────────────────────────
+# [4] 영상 스트림 열기 / 끊기면 다시 열기
+# ───────────────────────────────────────────────
+def open_stream():
+    """ESP32-CAM 영상을 연다. 성공하면 cap 반환, 실패하면 None."""
+    cap = cv2.VideoCapture(URL)
+    try:
+        cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)   # 내부 버퍼 최소화(오래된 프레임 안 쌓이게)
+    except Exception:
+        pass
+    if cap.isOpened():
+        print("[STREAM] open OK")
+        return cap
+    print("[STREAM] open FAILED")
+    cap.release()
+    return None
+
+
+def reconnect_stream(old_cap):
+    """기존 연결을 닫고, 다시 연결될 때까지 계속 시도."""
+    print("[STREAM] reconnecting...")
+    try:
+        if old_cap is not None:
+            old_cap.release()
+    except Exception:
+        pass
+    while True:
+        cap = open_stream()
+        if cap is not None:
+            print("[STREAM] reconnected")
+            return cap
+        time.sleep(RECONNECT_WAIT)
+
+
+cap = open_stream()
+while cap is None:        # 처음에 한 번에 안 열리면 열릴 때까지 재시도
+    time.sleep(RECONNECT_WAIT)
+    cap = open_stream()
+
+
+# ───────────────────────────────────────────────
+# [5] 추적/정지 감지 상태 변수
+# ───────────────────────────────────────────────
+last_x = -1; last_y = -1          # 마지막으로 본 손 위치
+miss_count = 0                    # 손을 놓친 연속 횟수
+MAX_MISS = 20                     # 이만큼 놓치면 "손 없음" 처리
+
+x_history = []; y_history = []    # 좌표 평활화용(떨림 줄이기)
+SMOOTH_N = 8
+
+read_fail = 0                     # 영상 읽기 연속 실패 횟수
+
+coord_window = collections.deque(maxlen=WINDOW_SIZE)  # 최근 좌표 모음(정지 판단용)
+last_inference_time = 0.0
+show_preview = True
+
+
+# 손이 충분히 멈췄는지 판단: 최근 좌표의 흔들림(표준편차)이 작으면 True
+def is_still():
+    if len(coord_window) < MIN_FRAMES_FOR_DETECT:
+        return False
+    coords = np.array(coord_window)
+    x_std = np.std(coords[:, 0])   # x 흔들림
+    y_std = np.std(coords[:, 1])   # y 흔들림
+    return x_std < STILLNESS_THRESHOLD and y_std < STILLNESS_THRESHOLD
+
+
+# 잘라낸 손 이미지를 96×96 흑백(uint8)으로 정리
+def make_gray_96(seg_img):
+    if seg_img is None:
+        return None
+    if len(seg_img.shape) == 3:                       # 컬러면 흑백으로
+        seg_gray = cv2.cvtColor(seg_img, cv2.COLOR_BGR2GRAY)
+    else:
+        seg_gray = seg_img
+    if seg_gray.dtype != np.uint8:                    # 0~255 정수로 맞춤
+        seg_gray = cv2.normalize(seg_gray, None, 0, 255, cv2.NORM_MINMAX)
+        seg_gray = seg_gray.astype(np.uint8)
+    if seg_gray.shape != (RAW_H, RAW_W):              # 크기를 96×96으로
+        seg_gray = cv2.resize(seg_gray, (RAW_W, RAW_H), interpolation=cv2.INTER_AREA)
+    return seg_gray
+
+
+# ───────────────────────────────────────────────
+# [6] 잘라낸 손 이미지를 ESP32-CAM(→Pico)으로 UDP 전송
+#   포맷: 시작('S'+크기) → 데이터('D'+조각들) → 끝('E')
+# ───────────────────────────────────────────────
+def send_raw_for_inference(seg_img):
+    seg_gray = make_gray_96(seg_img)
+    if seg_gray is None:
+        print("[ERROR] segmentation image is None"); return False
+    if seg_gray.shape != (RAW_H, RAW_W):
+        print(f"[ERROR] RAW shape error: {seg_gray.shape}"); return False
+
+    raw_bytes = seg_gray.tobytes()        # 이미지를 바이트 줄로
+    raw_size = len(raw_bytes)
+    if raw_size != RAW_SIZE:
+        print(f"[ERROR] RAW size error: {raw_size}"); return False
+
+    # 디버그용 정보 출력(체크섬·최소·최대·평균 밝기)
+    checksum = int(np.sum(seg_gray)) & 0xFFFFFFFF
+    print(f"[RAW] size={raw_size} checksum={checksum} "
+          f"min={int(seg_gray.min())} max={int(seg_gray.max())} avg={float(seg_gray.mean()):.1f}")
+
+    if SAVE_DEBUG_IMAGE:                    # 보낸 이미지를 파일로도 저장(확인용)
+        try: cv2.imwrite(DEBUG_IMAGE_PATH, seg_gray); print(f"[DEBUG] saved image: {DEBUG_IMAGE_PATH}")
+        except Exception as e: print(f"[DEBUG] image save failed: {e}")
+    try:
+        with open(DEBUG_RAW_PATH, "wb") as f: f.write(raw_bytes)
+        print(f"[DEBUG] saved raw: {DEBUG_RAW_PATH}")
+    except Exception as e: print(f"[DEBUG] raw save failed: {e}")
+
+    try:
+        # (1) 시작 신호: 'S' + 전체 크기(2바이트)
+        sock.sendto(b"S" + raw_size.to_bytes(2, "little"), (ESP32_IP, ESP32_PORT))
+        time.sleep(UDP_CHUNK_DELAY)
+
+        # (2) 데이터: 512바이트씩 'D'+번호+조각 으로 전송
+        chunk_count = 0; chunk_index = 0
+        for offset in range(0, raw_size, UDP_DATA_CHUNK):
+            chunk = raw_bytes[offset:offset + UDP_DATA_CHUNK]
+            sock.sendto(b"D" + chunk_index.to_bytes(1, "little") + chunk, (ESP32_IP, ESP32_PORT))
+            chunk_count += 1
+            chunk_index = (chunk_index + 1) % 256
+            time.sleep(UDP_CHUNK_DELAY)
+
+        # (3) 끝 신호: 'E'
+        sock.sendto(b"E", (ESP32_IP, ESP32_PORT))
+        print(f"[UDP] RAW chunk sent: Start + {chunk_count} Data + End")
+        return True
+    except Exception as e:
+        print(f"[ERROR] UDP send failed: {e}"); return False
+
+
+print("\n=== 실시간 손 제스처 추론 시작 / 원본 grayscale 전송 ===")
+print("키 입력:  q=종료  p=미리보기 토글\n")
+
+
+# ───────────────────────────────────────────────
+# [7] 메인 루프 — 영상 한 프레임씩 처리하며 계속 반복
+# ───────────────────────────────────────────────
+try:
+    while True:
+        # (A) 영상 한 프레임 읽기 (예외가 나도 안 죽게 try)
+        try:
+            ret, frame = cap.read()
+        except Exception as e:
+            print(f"[STREAM] read exception: {e}")
+            ret, frame = False, None
+
+        # (B) 읽기 실패(끊김/손상) → 여러 번 실패하면 재연결
+        if not ret or frame is None or frame.size == 0:
+            read_fail += 1
+            if read_fail >= MAX_READ_FAIL:
+                print(f"[STREAM] read fail {read_fail}회 → 재연결")
+                cap = reconnect_stream(cap); read_fail = 0
+            else:
+                time.sleep(0.01)
+            continue
+        read_fail = 0                          # 정상 프레임 → 실패 카운트 리셋
+
+        clean_frame = frame.copy()             # 추론용(깨끗한) 원본
+        display_frame = frame.copy()           # 화면 표시용(그림 그릴 것)
+
+        # (C) MediaPipe로 손 찾기 (예외 방어)
+        try:
+            rgb = cv2.cvtColor(clean_frame, cv2.COLOR_BGR2RGB)
+            results = hands.process(rgb)
+        except Exception as e:
+            print(f"[MP] process exception: {e}")
+            continue
+
+        h, w, _ = clean_frame.shape
+        current_seg = None
+        landmarks_valid = False
+
+        # (D) 손을 찾았으면
+        if results.multi_hand_landmarks:
+            for hl in results.multi_hand_landmarks:
+                # 손 영역만 96×96으로 잘라냄 (segmenter 사용)
+                try:
+                    seg = segment_hand_to_96x96(clean_frame, hl)
+                except Exception as e:
+                    print(f"[SEG] exception: {e}"); seg = None
+                if seg is not None:
+                    current_seg = seg; landmarks_valid = True
+
+                # 화면에 손 골격 그리기
+                mp_draw.draw_landmarks(display_frame, hl, mp_hands.HAND_CONNECTIONS)
+
+                # 손바닥 중심(landmark 9) 좌표 계산
+                palm = hl.landmark[9]
+                px = int(palm.x * w); py = int(palm.y * h)
+
+                # 최근 좌표 평균 → 떨림 줄이기(평활화)
+                x_history.append(px); y_history.append(py)
+                if len(x_history) > SMOOTH_N:
+                    x_history.pop(0); y_history.pop(0)
+                avg_x = int(sum(x_history) / len(x_history))
+                avg_y = int(sum(y_history) / len(y_history))
+
+                cv2.circle(display_frame, (avg_x, avg_y), 15, (0, 0, 255), -1)  # 손 위치 빨간 점
+                last_x = avg_x; last_y = avg_y; miss_count = 0
+
+                # ★ 손 좌표를 ESP32-CAM으로 전송 (서보 추적용) ★
+                sock.sendto(f"P,{avg_x},{avg_y}".encode(), (ESP32_IP, ESP32_PORT))
+                coord_window.append((avg_x, avg_y))   # 정지 판단용으로도 저장
+                break
+
+        # (E) 손을 못 찾았으면
+        else:
+            miss_count += 1
+            if miss_count < MAX_MISS and last_x >= 0:
+                # 잠깐 놓친 거면 마지막 위치 유지
+                sock.sendto(f"P,{last_x},{last_y}".encode(), (ESP32_IP, ESP32_PORT))
+            else:
+                # 오래 놓치면 "손 없음" 신호 'N'
+                sock.sendto(b"N", (ESP32_IP, ESP32_PORT))
+            coord_window.clear()
+
+        # (F) 쿨다운 확인 — 방금 추론했으면 잠시 안 함
+        now = time.time()
+        if now - last_inference_time < COOLDOWN_SEC:
+            remain = COOLDOWN_SEC - (now - last_inference_time)
+            cv2.putText(display_frame, f"Cooldown {remain:.1f}s", (10, h - 15),
+                        cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 165, 255), 2)
+        else:
+            # (G) 손이 멈췄고 자를 이미지가 있으면 → 추론 전송!
+            if landmarks_valid and is_still() and current_seg is not None:
+                print("\n[*** 정지 감지 -> RAW 추론 전송 ***]")
+                if send_raw_for_inference(current_seg):     # ★ 이미지 전송 ★
+                    last_inference_time = now
+                    coord_window.clear()
+                    cv2.putText(display_frame, "INFERENCE!", (w // 2 - 100, h // 2),
+                                cv2.FONT_HERSHEY_SIMPLEX, 1.2, (0, 255, 255), 3)
+
+        # (H) 화면에 상태 표시(안정도 / 추적중 / 손없음)
+        if landmarks_valid:
+            if len(coord_window) >= MIN_FRAMES_FOR_DETECT:
+                coords = np.array(coord_window)
+                stability = max(np.std(coords[:, 0]), np.std(coords[:, 1]))
+                color = (0, 255, 0) if stability < STILLNESS_THRESHOLD else (255, 255, 0)
+                cv2.putText(display_frame, f"Stability: {stability:.1f}", (10, 25),
+                            cv2.FONT_HERSHEY_SIMPLEX, 0.55, color, 2)
+            else:
+                cv2.putText(display_frame, f"Tracking... {len(coord_window)}/{MIN_FRAMES_FOR_DETECT}",
+                            (10, 25), cv2.FONT_HERSHEY_SIMPLEX, 0.55, (255, 255, 255), 2)
+        else:
+            cv2.putText(display_frame, "NO HAND", (10, 25),
+                        cv2.FONT_HERSHEY_SIMPLEX, 0.55, (0, 100, 255), 2)
+
+        # (I) 창에 영상 표시
+        cv2.imshow("ESP32-CAM Inference", display_frame)
+        if show_preview and current_seg is not None:
+            preview = cv2.resize(make_gray_96(current_seg), (240, 240), interpolation=cv2.INTER_NEAREST)
+            cv2.imshow("Segmented Preview 96x96", preview)   # 잘린 손 이미지 미리보기
+
+        # (J) 키 입력 처리
+        key = cv2.waitKey(1) & 0xFF
+        if key == ord("q"):           # q = 종료
+            break
+        elif key == ord("p"):         # p = 미리보기 켜고 끄기
+            show_preview = not show_preview
+            if not show_preview:
+                try: cv2.destroyWindow("Segmented Preview 96x96")
+                except Exception: pass
+
+# ───────────────────────────────────────────────
+# [8] 종료 시 정리 (창 닫기, 소켓 닫기)
+# ───────────────────────────────────────────────
+finally:
+    try: cap.release()
+    except Exception: pass
+    cv2.destroyAllWindows()
+    sock.close()
+    print("\n=== 종료 ===")
+
